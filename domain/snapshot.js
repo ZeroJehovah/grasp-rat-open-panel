@@ -8,6 +8,13 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const TICK_MS = 50;
 const DEFAULT_MIN_STEADY_ENTITIES = 900;
 const MAX_HISTORY_DAYS = 62;
+// The game resets its tick counter at 00:00 Asia/Shanghai, so `business day
+// start + tick` is an exact clock. A mid-day restart (deploy, crash) restarts
+// the counter without moving the business day, and every event then appears to
+// have happened hours earlier than it did. A slow tick rate also drifts against
+// the wall clock (~10 minutes per day), so the fallback only kicks in once the
+// day-start reading is off by far more than that drift can explain.
+const MAX_TICK_CLOCK_SKEW_MS = 30 * 60 * 1000;
 const SCHEMA_VERSION = 'snapshot-v1';
 const DATE_PRESET_KEYS = Object.freeze(['today', 'yesterday', 'this-week', 'last-week', 'this-month', 'last-month']);
 
@@ -73,14 +80,38 @@ function dateToUtcStart(dateString) {
   return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) - (8 * 60 * 60 * 1000);
 }
 
-function tickToDate(serverDay, tick) {
-  const start = dateToUtcStart(serverDay);
+// Resolves the wall-clock instant of tick 0 for one snapshot's tick run.
+// Normal snapshots keep the business-day start (exact while the server resets
+// ticks at midnight). When the observed time proves the run started later than
+// that — a restart the game kept inside the same business day — the observation
+// becomes the anchor, which is accurate to the snapshot publish cadence (~30s)
+// instead of being hours off.
+function resolveTickAnchor({ serverDay, serverTick, observedAt, maxSkewMs } = {}) {
+  const configuredMaxSkew = Number(maxSkewMs);
+  const limit = Number.isFinite(configuredMaxSkew) ? configuredMaxSkew : MAX_TICK_CLOCK_SKEW_MS;
+  const dayStartMs = dateToUtcStart(serverDay);
+  const observedAtMs = new Date(observedAt).getTime();
+  const tickMs = isFiniteNumber(Number(serverTick)) ? Number(serverTick) * TICK_MS : null;
+  const resolved = { mode: 'day_start', anchorMs: dayStartMs, skewMs: null, limitMs: limit, dayStartMs };
+  if (tickMs === null || !Number.isFinite(dayStartMs) || !Number.isFinite(observedAtMs)) return resolved;
+  const skewMs = observedAtMs - (dayStartMs + tickMs);
+  resolved.skewMs = skewMs;
+  if (Math.abs(skewMs) > limit) {
+    resolved.mode = 'observed';
+    resolved.anchorMs = observedAtMs - tickMs;
+  }
+  return resolved;
+}
+
+function tickToDate(serverDay, tick, anchorMs = null) {
+  const hasAnchor = anchorMs !== null && anchorMs !== undefined && anchorMs !== '';
+  const start = hasAnchor && Number.isFinite(Number(anchorMs)) ? Number(anchorMs) : dateToUtcStart(serverDay);
   if (!Number.isFinite(start) || !isFiniteNumber(Number(tick))) return null;
   return new Date(start + Number(tick) * TICK_MS);
 }
 
-function tickToIso(serverDay, tick) {
-  const date = tickToDate(serverDay, tick);
+function tickToIso(serverDay, tick, anchorMs = null) {
+  const date = tickToDate(serverDay, tick, anchorMs);
   return date ? date.toISOString() : null;
 }
 
@@ -246,6 +277,12 @@ function parseSnapshot(body, options = {}) {
   const firstDayKey = entities.find(entity => isInteger(entity?.daily_budget_day_key_utc8))?.daily_budget_day_key_utc8;
   const observedAt = options.observedAt || new Date();
   const serverDay = dateFromDayKey(firstDayKey) || localDateFromTimestamp(observedAt);
+  const tickAnchor = resolveTickAnchor({
+    serverDay,
+    serverTick: top.tick,
+    observedAt,
+    maxSkewMs: options.maxTickClockSkewMs
+  });
   const previous = options.previous || null;
   const resetGeneration = previous && isFiniteNumber(top.tick) && Number(top.tick) < Number(previous.serverTick)
     ? Number(previous.resetGeneration || 0) + 1
@@ -274,6 +311,9 @@ function parseSnapshot(body, options = {}) {
     serverDay,
     resetGeneration,
     serverTick: top.tick ?? null,
+    tickAnchor: tickAnchor.mode,
+    tickAnchorMs: tickAnchor.anchorMs,
+    tickClockSkewMs: tickAnchor.skewMs,
     snapshotId,
     snapshotKey,
     observedAt: new Date(observedAt).toISOString(),
@@ -390,6 +430,7 @@ module.exports = {
   TICK_MS,
   DEFAULT_MIN_STEADY_ENTITIES,
   MAX_HISTORY_DAYS,
+  MAX_TICK_CLOCK_SKEW_MS,
   SCHEMA_VERSION,
   ENTITY_FIELDS,
   STATE_FIELDS,
@@ -401,6 +442,7 @@ module.exports = {
   localDateFromTimestamp,
   dateFromDayKey,
   dateToUtcStart,
+  resolveTickAnchor,
   tickToDate,
   tickToIso,
   businessDateRange,

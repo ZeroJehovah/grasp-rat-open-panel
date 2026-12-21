@@ -2,7 +2,8 @@
 
 const assert = require('assert');
 const crypto = require('crypto');
-const { addDays, isDateRangeCovered, parseSnapshot, presetRangesForDates } = require('../domain/snapshot');
+const { addDays, isDateRangeCovered, parseSnapshot, presetRangesForDates, resolveTickAnchor, tickToIso } = require('../domain/snapshot');
+const { estimateRunAnchor, planEventTimeRepair } = require('../commands/repair-event-times');
 const { ProjectionEngine } = require('../domain/projector');
 
 assert.strictEqual(addDays('2024-02-28', 1), '2024-02-29');
@@ -399,6 +400,86 @@ function observation(engine, value, time) {
   assert.ok(!map.players.some(player => player.userId === 7), '实时地图不得含预热期残留的幽灵玩家');
   assert.ok(map.players.some(player => player.userId === 8), '稳定快照里确实在线的玩家保留');
   assert.strictEqual(engine.currentStates.get('7').online, false);
+})();
+
+// 回归：游戏在营业日中途重启时 tick 计数器归零，但业务日不变。按"业务日 00:00 + tick"
+// 换算，重启之后的事件会整体提前十几个小时——面板聊天里新消息排在当天凌晨、最新一条却
+// 停在重启前。锚点必须跟着观测时间走，且只影响重启后的那些运行段。
+(() => {
+  const normal = resolveTickAnchor({ serverDay: '2026-08-22', serverTick: 20000, observedAt: '2026-08-22T00:20:00+08:00' });
+  assert.strictEqual(normal.mode, 'day_start');
+  assert.strictEqual(normal.anchorMs, Date.UTC(2026, 7, 21, 16, 0, 0));
+  assert.strictEqual(tickToIso('2026-08-22', 100), '2026-08-21T16:00:05.000Z');
+
+  const restarted = resolveTickAnchor({ serverDay: '2026-08-22', serverTick: 100, observedAt: '2026-08-22T17:20:00+08:00' });
+  assert.strictEqual(restarted.mode, 'observed');
+  assert.strictEqual(restarted.anchorMs, Date.parse('2026-08-22T17:19:55+08:00'));
+  assert.ok(restarted.skewMs > 17 * 60 * 60 * 1000);
+  assert.strictEqual(tickToIso('2026-08-22', 90, restarted.anchorMs), '2026-08-22T09:19:59.500Z');
+
+  const parsed = parseSnapshot(body(100), { observedAt: '2026-08-22T17:20:00+08:00', minSteadyEntities: 1 });
+  assert.strictEqual(parsed.tickAnchor, 'observed');
+  assert.strictEqual(parsed.tickAnchorMs, Date.parse('2026-08-22T17:19:55+08:00'));
+  assert.strictEqual(parsed.serverDay, '2026-08-22');
+
+  const engine = new ProjectionEngine({ minSteadyEntities: 1 });
+  const restartMessage = { id: 9100, tick: 90, kind: 'kill', user_id: 8, target_user_id: 7, text: 'killer killed tester' };
+  observation(engine, body(100, { entity: { user_id: 7 } }, { messages: [restartMessage] }), '17:20:00');
+  const message = engine.messages.get('9100');
+  assert.strictEqual(message.event_at, '2026-08-22T09:19:59.500Z', '重启后的消息时间按观测锚点换算');
+  assert.strictEqual(message.local_date, '2026-08-22', '锚点修正不能把事件挪到别的业务日');
+  assert.strictEqual(engine.kills.get('9100').event_at, message.event_at);
+
+  // 重启后滚动消息缓冲里还留着上一轮的消息：它的 tick 比快照 tick 还大，套用本轮观测锚点
+  // 会把它算到“未来”，所以它继续走业务日映射。
+  const leftover = { id: 9101, tick: 1500, kind: 'kill', user_id: 8, target_user_id: 7, text: 'killer killed tester' };
+  observation(engine, body(110, { entity: { user_id: 7 } }, { messages: [leftover] }), '17:21:00');
+  const leftoverMessage = engine.messages.get('9101');
+  assert.strictEqual(leftoverMessage.event_at, '2026-08-21T16:01:15.000Z');
+  assert.ok(Date.parse(leftoverMessage.event_at) < Date.parse('2026-08-22T09:21:00.000Z'), '事件时间不得晚于观测时间');
+})();
+
+// 修复命令：把已经入库的重启段事件时间重算一遍。锚点取该段里最"新鲜"的那次观测
+// (first_observed_at - tick*50ms 的最小值)，业务日不许变，窗口混入两段时直接报错。
+(() => {
+  const anchor = Date.parse('2026-12-21T17:12:24+08:00');
+  const row = (messageId, tick, observedAtIso, eventAtIso) => ({
+    serverDay: '2026-12-21',
+    messageId: String(messageId),
+    tick,
+    firstObservedAtMs: Date.parse(observedAtIso),
+    eventAtMs: Date.parse(eventAtIso)
+  });
+  const rows = [
+    row(101, 120, '2026-12-21T17:12:30+08:00', '2026-12-21T00:00:06+08:00'),
+    row(102, 900, '2026-12-21T17:13:09+08:00', '2026-12-21T00:00:45+08:00'),
+    row(103, 1800, '2026-12-21T17:13:54+08:00', '2026-12-21T00:01:30+08:00')
+  ];
+  const estimate = estimateRunAnchor(rows);
+  assert.strictEqual(estimate.anchorMs, anchor);
+  assert.strictEqual(estimate.spreadMs, 0);
+  const plan = planEventTimeRepair(rows);
+  assert.strictEqual(plan.updates.length, 3);
+  assert.strictEqual(plan.days[0].status, 'repaired');
+  assert.strictEqual(new Date(plan.updates[0].afterMs).toISOString(), '2026-12-21T09:12:30.000Z');
+  assert.strictEqual(new Date(plan.updates[2].afterMs).toISOString(), '2026-12-21T09:13:54.000Z');
+
+  // 已经按业务日锚定的行不用动。
+  const healthy = [row(201, 60000, '2026-12-21T00:51:00+08:00', '2026-12-21T00:50:00+08:00')];
+  const healthyPlan = planEventTimeRepair(healthy);
+  assert.strictEqual(healthyPlan.updates.length, 0);
+  assert.strictEqual(healthyPlan.days[0].status, 'already-anchored');
+
+  // 窗口里混进重启前的一段时，锚点估计会被拉回日初，必须报错而不是乱改。
+  const mixed = rows.concat([row(301, 1_100_000, '2026-12-21T15:20:00+08:00', '2026-12-21T15:16:40+08:00')]);
+  assert.throws(() => planEventTimeRepair(mixed), /spans more than one tick run/);
+
+  // 消息不可能比首次看到它的快照还新：算出来的时间要封顶在观测时刻。
+  const clamped = planEventTimeRepair([
+    row(401, 0, '2026-12-21T17:12:30+08:00', '2026-12-21T00:00:00+08:00'),
+    row(402, 2000, '2026-12-21T17:12:40+08:00', '2026-12-21T00:01:40+08:00')
+  ]);
+  assert.strictEqual(clamped.updates[1].afterMs, Date.parse('2026-12-21T17:12:40+08:00'), '不得晚于观测时刻');
 })();
 
 console.log('domain tests passed');

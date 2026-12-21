@@ -14,6 +14,7 @@
     "finalize-day": "node commands/finalize-day.js",
     "refresh-map": "node commands/refresh-map-metadata.js",
     "retention": "node commands/retention.js",
+    "repair:event-times": "node commands/repair-event-times.js",
     "api": "node api/index.js",
     "frontend:dev": "vite --config frontend/vite.config.ts",
     "frontend:build": "vite build --config frontend/vite.config.ts",

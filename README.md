@@ -55,6 +55,21 @@ Replay a local raw window without writing secrets or raw data to Git:
 node commands/replay-snapshots.js ../data/raw-snapshots
 ```
 
+The projector converts a message `tick` into an event time. That is exact while
+the game resets its tick counter at the start of the Asia/Shanghai business day;
+a mid-day restart (a deploy or a crash) restarts the counter inside the same day
+and would place the following events hours too early. `parseSnapshot` therefore
+anchors such a run on its observation time (`tickAnchor: 'observed'`) and falls
+back to the business-day start otherwise. Messages carried over from the previous
+run keep the business-day mapping and are never dated after their observation.
+Rows projected before that fallback existed can be re-anchored with a command
+that is a dry run unless `--apply` is given and that refuses a window containing
+more than one tick run:
+
+```bash
+node commands/repair-event-times.js --from 2026-12-21T08:49:00Z --to 2026-12-21T09:13:00Z
+```
+
 The supplied window is expected to produce 1,044 unique versions, 89 duplicate
 observations, 20 warming-up versions, 808 messages, 684 kills and 3,426 Drop
 lifecycle objects, with a successful base+delta rebuild check.

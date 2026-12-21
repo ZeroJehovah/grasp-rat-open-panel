@@ -572,7 +572,14 @@ class ProjectionEngine {
       const namesFromText = parseKillNames(message.text);
       const killerName = this.resolveName(message.user_id, entitiesByUser) || namesFromText.killer;
       const victimName = this.resolveName(message.target_user_id, entitiesByUser) || namesFromText.victim;
-      const eventAt = tickToIso(parsed.serverDay, message.tick);
+      // A restarted server keeps its rolling message buffer, so one snapshot can
+      // carry messages whose tick belongs to the previous run. Only ticks from
+      // the snapshot's own run share its anchor; the leftovers keep the
+      // business-day mapping and can never be dated after the observation.
+      const sameRun = Number.isFinite(parsed.serverTick) && message.tick <= parsed.serverTick;
+      const rawEventAt = tickToIso(parsed.serverDay, message.tick, sameRun ? parsed.tickAnchorMs : null);
+      const observedAtMs = Date.parse(version.observed_at);
+      const eventAt = rawEventAt && Number.isFinite(observedAtMs) && Date.parse(rawEventAt) > observedAtMs ? version.observed_at : rawEventAt;
       const event = {
         message_id: messageKey,
         server_day: parsed.serverDay,
