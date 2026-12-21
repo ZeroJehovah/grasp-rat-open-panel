@@ -1,20 +1,21 @@
 #!/usr/bin/env node
 'use strict';
 
-// Re-anchors tick-derived event times that were projected while the game
-// server had restarted inside a business day (a deploy or a crash): the tick
-// counter restarts at 0, `business day start + tick` then reports an event hours
-// before it happened, and chat/kill rows land in the wrong part of the day.
-// Projection now anchors such runs on their observation time, this command
-// repairs rows that were already stored. It only rewrites `event_at`; the
-// business day (`server_day` / `local_date`) never moves.
+// Re-dates tick-derived event times from observation evidence.
 //
-// usage: repair-event-times.js --from <ISO> [--to <ISO>] [--apply]
+// Two modes, both dry run unless `--apply` is given and neither ever moves an
+// event into another business day:
 //
-// `--from` must be tight enough to contain only the affected tick run: the
-// anchor is estimated as `min(first_observed_at - tick * 50ms)` over the rows in
-// the window, so a window that still contains the pre-restart run yields the
-// business-day anchor and the command reports nothing to repair.
+//   --day YYYY-MM-DD   Rebuild the tick clock for the day from
+//                      `panel_version_dedupe` (every stored version carries
+//                      its own `server_tick` and `observed_at`) and interpolate
+//                      each message's event time. This is the accurate mode:
+//                      it follows the real tick rate of every run, including a
+//                      mid-day restart or a clock jump.
+//   --from/--to        Window mode, for when no version evidence is left. The
+//                      anchor is estimated as `min(first_observed_at - tick *
+//                      50ms)` over the rows in the window, so keep the window
+//                      inside a single tick run.
 
 const { Client } = require('pg');
 const {
@@ -23,11 +24,12 @@ const {
   dateToUtcStart,
   localDateFromTimestamp
 } = require('../domain/snapshot');
+const { buildTickClock } = require('../domain/tick-clock');
 
 const SAMPLE_LIMIT = 5;
 
 function parseArgs(argv) {
-  const options = { from: null, to: null, apply: false, help: false };
+  const options = { from: null, to: null, day: null, apply: false, help: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const value = () => {
@@ -37,17 +39,21 @@ function parseArgs(argv) {
     };
     if (arg === '--from') options.from = value();
     else if (arg === '--to') options.to = value();
+    else if (arg === '--day') options.day = value();
     else if (arg === '--apply') options.apply = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else throw new Error(`unknown argument: ${arg}`);
   }
+  if (options.day !== null && !/^\d{4}-\d{2}-\d{2}$/.test(options.day)) throw new Error(`invalid --day: ${options.day}`);
+  if (options.day !== null && options.from !== null) throw new Error('--day and --from are mutually exclusive');
   for (const field of ['from', 'to']) {
     if (options[field] === null) continue;
     const parsed = new Date(options[field]);
     if (Number.isNaN(parsed.getTime())) throw new Error(`invalid --${field}: ${options[field]}`);
     options[`${field}Ms`] = parsed.getTime();
   }
-  if (!options.help && options.from === null) throw new Error('--from is required');
+  if (!options.help && options.day === null && options.from === null) throw new Error('either --day or --from is required');
+  if (options.day !== null) return options;
   if (options.to === null) {
     options.to = new Date().toISOString();
     options.toMs = Date.parse(options.to);
@@ -58,10 +64,11 @@ function parseArgs(argv) {
 
 function usage() {
   return [
-    'Usage: repair-event-times.js --from <ISO> [--to <ISO>] [--apply]',
+    'Usage: repair-event-times.js (--day YYYY-MM-DD | --from <ISO> [--to <ISO>]) [--apply]',
     '',
-    '  --from <ISO>   First observation timestamp of the affected tick run',
-    '  --to <ISO>     Exclusive upper bound (default: now)',
+    '  --day <date>   Rebuild the day\'s tick clock from stored version evidence',
+    '  --from <ISO>   Window mode: first observation timestamp of one tick run',
+    '  --to <ISO>     Window mode: exclusive upper bound (default: now)',
     '  --apply        Write the repair (default: dry run)',
     '  -h, --help     Show this help'
   ].join('\n');
@@ -187,6 +194,95 @@ async function applyUpdates(client, updates) {
   return { messages: messages.rowCount, kills: kills.rowCount };
 }
 
+async function loadVersionPoints(client, serverDay) {
+  const result = await client.query(`SELECT server_day::text AS server_day, reset_generation, server_tick, observed_at
+    FROM panel_version_dedupe
+    WHERE server_day = $1::date
+    ORDER BY observed_at, server_tick`, [serverDay]);
+  return result.rows.map(row => ({
+    serverDay: row.server_day,
+    resetGeneration: Number(row.reset_generation),
+    tick: Number(row.server_tick),
+    observedAtMs: new Date(row.observed_at).getTime()
+  }));
+}
+
+function percentile(values, ratio) {
+  if (values.length === 0) return null;
+  const sorted = values.slice().sort((left, right) => left - right);
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * ratio))];
+}
+
+// Every stored version is a sample of the game's tick clock, so a message's time
+// is interpolated between the two versions whose ticks bracket its own instead
+// of being derived from a fixed millisecond-per-tick guess. Messages the buffer
+// carried over from a previous run cannot be attributed by tick; they keep the
+// tightest bound available, which is the observation that reported them.
+function planDayRepair(rows, clock) {
+  const updates = [];
+  const perDay = new Map();
+  const skipped = [];
+  for (const row of rows) {
+    if (!perDay.has(row.serverDay)) {
+      perDay.set(row.serverDay, { serverDay: row.serverDay, rows: 0, corrected: 0, unchanged: 0, carriedOver: 0, residuals: [] });
+    }
+    const day = perDay.get(row.serverDay);
+    day.rows += 1;
+    const run = clock.runAt(row.firstObservedAtMs);
+    if (!run) {
+      skipped.push(row.messageId);
+      continue;
+    }
+    const mapped = clock.at(run.serverDay, run.resetGeneration, row.tick);
+    if (!mapped || !Number.isFinite(mapped.ms)) {
+      skipped.push(row.messageId);
+      continue;
+    }
+    // A tick whose interpolated time is later than the observation that carried it
+    // cannot belong to this run: the buffer still held messages from the previous
+    // one. The observation stays the tightest bound for those.
+    if (mapped.ms > row.firstObservedAtMs + 1000) day.carriedOver += 1;
+    const boundedMs = Math.min(mapped.ms, row.firstObservedAtMs);
+    const localDate = localDateFromTimestamp(boundedMs);
+    if (localDate !== row.serverDay) {
+      // Extrapolation for a tick far outside the run can leave the business day.
+      skipped.push(row.messageId);
+      continue;
+    }
+    day.residuals.push((row.firstObservedAtMs - boundedMs) / 1000);
+    if (row.eventAtMs !== null && Math.abs(row.eventAtMs - boundedMs) < 1000) {
+      day.unchanged += 1;
+      continue;
+    }
+    day.corrected += 1;
+    updates.push({ serverDay: row.serverDay, messageId: row.messageId, tick: Number(row.tick), beforeMs: row.eventAtMs, afterMs: boundedMs });
+  }
+  const days = [...perDay.values()].map(day => ({
+    serverDay: day.serverDay,
+    rows: day.rows,
+    corrected: day.corrected,
+    unchanged: day.unchanged,
+    carriedOver: day.carriedOver,
+    residualMedianS: percentile(day.residuals, 0.5),
+    residualMaxS: day.residuals.length ? Math.max(...day.residuals) : null
+  }));
+  return { days, updates, skipped };
+}
+
+async function loadDayRows(client, serverDay) {
+  const result = await client.query(`SELECT server_day::text AS server_day, message_id, tick, event_at, first_observed_at
+    FROM panel_message_events
+    WHERE server_day = $1::date
+    ORDER BY first_observed_at, message_id`, [serverDay]);
+  return result.rows.map(row => ({
+    serverDay: row.server_day,
+    messageId: String(row.message_id),
+    tick: Number(row.tick),
+    eventAtMs: row.event_at === null ? null : new Date(row.event_at).getTime(),
+    firstObservedAtMs: new Date(row.first_observed_at).getTime()
+  }));
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
@@ -198,8 +294,19 @@ async function main() {
   await client.connect();
   try {
     await client.query('BEGIN');
-    const rows = await loadRows(client, options);
-    const plan = planEventTimeRepair(rows);
+    const dayMode = options.day !== null;
+    const rows = dayMode ? await loadDayRows(client, options.day) : await loadRows(client, options);
+    let plan;
+    let clockSummary = null;
+    if (dayMode) {
+      const points = await loadVersionPoints(client, options.day);
+      if (points.length === 0) throw new Error(`no stored versions for ${options.day}; use --from/--to window mode instead`);
+      const clock = buildTickClock(points);
+      clockSummary = clock.summary();
+      plan = planDayRepair(rows, clock);
+    } else {
+      plan = planEventTimeRepair(rows);
+    }
     const samples = plan.updates.slice(0, SAMPLE_LIMIT).map(update => ({
       serverDay: update.serverDay,
       messageId: update.messageId,
@@ -213,13 +320,16 @@ async function main() {
     else await client.query('ROLLBACK');
     console.log(JSON.stringify({
       type: 'event-times-repaired',
-      from: new Date(options.fromMs).toISOString(),
-      to: new Date(options.toMs).toISOString(),
+      mode: dayMode ? 'day' : 'window',
+      day: options.day,
+      from: dayMode ? null : new Date(options.fromMs).toISOString(),
+      to: dayMode ? null : new Date(options.toMs).toISOString(),
       apply: options.apply,
       scanned: rows.length,
       corrected: plan.updates.length,
       skipped: plan.skipped.length,
       written,
+      clock: clockSummary,
       days: plan.days,
       samples
     }));
@@ -242,6 +352,9 @@ module.exports = {
   parseArgs,
   estimateRunAnchor,
   planEventTimeRepair,
+  planDayRepair,
   loadRows,
+  loadDayRows,
+  loadVersionPoints,
   applyUpdates
 };

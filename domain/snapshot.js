@@ -81,25 +81,28 @@ function dateToUtcStart(dateString) {
 }
 
 // Resolves the wall-clock instant of tick 0 for one snapshot's tick run.
-// Normal snapshots keep the business-day start (exact while the server resets
-// ticks at midnight). When the observed time proves the run started later than
-// that — a restart the game kept inside the same business day — the observation
-// becomes the anchor, which is accurate to the snapshot publish cadence (~30s)
-// instead of being hours off.
-function resolveTickAnchor({ serverDay, serverTick, observedAt, maxSkewMs } = {}) {
-  const configuredMaxSkew = Number(maxSkewMs);
-  const limit = Number.isFinite(configuredMaxSkew) ? configuredMaxSkew : MAX_TICK_CLOCK_SKEW_MS;
+// Resolves the wall-clock instant of tick 0 for one snapshot's tick run.
+//
+// The business-day start is NOT a trustworthy clock: the game's tick counter
+// runs slightly slower than 20/s and its rate changes between runs, so a
+// day-start anchor accumulates tens of minutes of drift in a single day (46
+// minutes on 2026-12-21) and a mid-day restart moves it by hours. Anchoring each
+// frame on its own observation keeps the error at the snapshot publish cadence
+// (~30s) no matter how long the run has been going or how the rate wanders.
+//
+// The day-start anchor therefore survives only as the fallback when the snapshot
+// has no usable tick or observation time, and as the mapping for messages the
+// buffer carried over from a previous run (they can never be dated after the
+// observation that reported them).
+function resolveTickAnchor({ serverDay, serverTick, observedAt } = {}) {
   const dayStartMs = dateToUtcStart(serverDay);
   const observedAtMs = new Date(observedAt).getTime();
   const tickMs = isFiniteNumber(Number(serverTick)) ? Number(serverTick) * TICK_MS : null;
-  const resolved = { mode: 'day_start', anchorMs: dayStartMs, skewMs: null, limitMs: limit, dayStartMs };
-  if (tickMs === null || !Number.isFinite(dayStartMs) || !Number.isFinite(observedAtMs)) return resolved;
-  const skewMs = observedAtMs - (dayStartMs + tickMs);
-  resolved.skewMs = skewMs;
-  if (Math.abs(skewMs) > limit) {
-    resolved.mode = 'observed';
-    resolved.anchorMs = observedAtMs - tickMs;
-  }
+  const resolved = { mode: 'day_start', anchorMs: dayStartMs, skewMs: null, dayStartMs };
+  if (tickMs === null || !Number.isFinite(observedAtMs)) return resolved;
+  resolved.mode = 'observed';
+  resolved.anchorMs = observedAtMs - tickMs;
+  resolved.skewMs = Number.isFinite(dayStartMs) ? observedAtMs - (dayStartMs + tickMs) : null;
   return resolved;
 }
 
@@ -280,8 +283,7 @@ function parseSnapshot(body, options = {}) {
   const tickAnchor = resolveTickAnchor({
     serverDay,
     serverTick: top.tick,
-    observedAt,
-    maxSkewMs: options.maxTickClockSkewMs
+    observedAt
   });
   const previous = options.previous || null;
   const resetGeneration = previous && isFiniteNumber(top.tick) && Number(top.tick) < Number(previous.serverTick)

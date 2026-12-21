@@ -3,7 +3,8 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const { addDays, isDateRangeCovered, parseSnapshot, presetRangesForDates, resolveTickAnchor, tickToIso } = require('../domain/snapshot');
-const { estimateRunAnchor, planEventTimeRepair } = require('../commands/repair-event-times');
+const { estimateRunAnchor, planDayRepair, planEventTimeRepair } = require('../commands/repair-event-times');
+const { buildTickClock } = require('../domain/tick-clock');
 const { ProjectionEngine } = require('../domain/projector');
 
 assert.strictEqual(addDays('2024-02-28', 1), '2024-02-29');
@@ -406,9 +407,12 @@ function observation(engine, value, time) {
 // 换算，重启之后的事件会整体提前十几个小时——面板聊天里新消息排在当天凌晨、最新一条却
 // 停在重启前。锚点必须跟着观测时间走，且只影响重启后的那些运行段。
 (() => {
+  // 日内漂移不容小觊：这一天的 tick 时钟并不能当作"业务日零点 + tick×50ms"来用。
   const normal = resolveTickAnchor({ serverDay: '2026-08-22', serverTick: 20000, observedAt: '2026-08-22T00:20:00+08:00' });
-  assert.strictEqual(normal.mode, 'day_start');
-  assert.strictEqual(normal.anchorMs, Date.UTC(2026, 7, 21, 16, 0, 0));
+  assert.strictEqual(normal.mode, 'observed');
+  assert.strictEqual(normal.anchorMs, Date.parse('2026-08-22T00:03:20+08:00'));
+  assert.strictEqual(normal.skewMs, 200_000, '日初换算与实际观测的偏差只作为证据上报');
+  // 无锚点调用仍然走业务日映射：那是留给上一轮缓冲消息的。
   assert.strictEqual(tickToIso('2026-08-22', 100), '2026-08-21T16:00:05.000Z');
 
   const restarted = resolveTickAnchor({ serverDay: '2026-08-22', serverTick: 100, observedAt: '2026-08-22T17:20:00+08:00' });
@@ -421,6 +425,11 @@ function observation(engine, value, time) {
   assert.strictEqual(parsed.tickAnchor, 'observed');
   assert.strictEqual(parsed.tickAnchorMs, Date.parse('2026-08-22T17:19:55+08:00'));
   assert.strictEqual(parsed.serverDay, '2026-08-22');
+
+  // 正常日的帧也以观测为锚点：消息时间不再随 tick 频率漂移累积。
+  const steadyDay = parseSnapshot(body(72000), { observedAt: '2026-08-22T01:01:30+08:00', minSteadyEntities: 1 });
+  assert.strictEqual(steadyDay.tickAnchor, 'observed');
+  assert.strictEqual(steadyDay.serverDay, '2026-08-22');
 
   const engine = new ProjectionEngine({ minSteadyEntities: 1 });
   const restartMessage = { id: 9100, tick: 90, kind: 'kill', user_id: 8, target_user_id: 7, text: 'killer killed tester' };
@@ -480,6 +489,41 @@ function observation(engine, value, time) {
     row(402, 2000, '2026-12-21T17:12:40+08:00', '2026-12-21T00:01:40+08:00')
   ]);
   assert.strictEqual(clamped.updates[1].afterMs, Date.parse('2026-12-21T17:12:40+08:00'), '不得晚于观测时刻');
+})();
+
+// 根治：tick 时钟由证据拟合，而不是假设。每个入库版本都带着 (server_tick,
+// observed_at)，所以插值能跟上真实的 tick 频率、中途重启和时钟跳变。
+(() => {
+  const point = (tick, iso, resetGeneration = 3) => ({ serverDay: '2026-12-21', resetGeneration, tick, observedAtMs: Date.parse(iso) });
+  const clock = buildTickClock([
+    point(36000, '2026-12-21T00:30:50+08:00'),
+    point(0, '2026-12-21T00:00:10+08:00'),
+    point(72000, '2026-12-21T01:01:50+08:00'),
+    // 同一个 tick 被多次观测：以最早那次为准，那是 tick 发生时刻的上界。
+    point(36000, '2026-12-21T00:31:20+08:00')
+  ]);
+  assert.strictEqual(clock.at('2026-12-21', 3, 36000).ms, Date.parse('2026-12-21T00:30:50+08:00'));
+  assert.strictEqual(clock.at('2026-12-21', 3, 0).ms, Date.parse('2026-12-21T00:00:10+08:00'));
+  const middle = clock.at('2026-12-21', 3, 54000);
+  assert.ok(middle.ms > Date.parse('2026-12-21T00:30:50+08:00') && middle.ms < Date.parse('2026-12-21T01:01:50+08:00'), '中点落在两个锚点之间');
+  assert.ok(Math.abs(middle.tickMs - 51) < 1.5, '局部速率来自证据而不是 50ms 常数');
+  const summary = clock.summary();
+  assert.strictEqual(summary.length, 1);
+  assert.strictEqual(summary[0].points, 3, '重复 tick 去重');
+  assert.ok(summary[0].ticksPerSecond > 18 && summary[0].ticksPerSecond < 22);
+
+  const rows = [
+    { serverDay: '2026-12-21', messageId: '501', tick: 36000, firstObservedAtMs: Date.parse('2026-12-21T00:30:50+08:00'), eventAtMs: Date.parse('2026-12-21T00:08:20+08:00') },
+    { serverDay: '2026-12-21', messageId: '502', tick: 54000, firstObservedAtMs: Date.parse('2026-12-21T00:46:40+08:00'), eventAtMs: Date.parse('2026-12-21T00:08:20+08:00') },
+    // tick 远大于本轮证据：属于上一轮缓冲消息，不得被挪出业务日。
+    { serverDay: '2026-12-21', messageId: '503', tick: 3_000_000, firstObservedAtMs: Date.parse('2026-12-21T00:31:00+08:00'), eventAtMs: Date.parse('2026-12-21T00:31:00+08:00') }
+  ];
+  const plan = planDayRepair(rows, clock);
+  assert.strictEqual(plan.updates.length, 2);
+  assert.strictEqual(plan.updates[0].afterMs, Date.parse('2026-12-21T00:30:50+08:00'));
+  assert.ok(plan.updates[1].afterMs >= Date.parse('2026-12-21T00:46:00+08:00') && plan.updates[1].afterMs <= Date.parse('2026-12-21T00:46:40+08:00'), '插值结果落在两个版本锚点之间，且不晚于观测');
+  assert.strictEqual(plan.days[0].corrected, 2);
+  assert.strictEqual(plan.days[0].carriedOver, 1, '跨轮残留由观测时间兑底并跳过');
 })();
 
 console.log('domain tests passed');

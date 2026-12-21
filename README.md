@@ -55,20 +55,30 @@ Replay a local raw window without writing secrets or raw data to Git:
 node commands/replay-snapshots.js ../data/raw-snapshots
 ```
 
-The projector converts a message `tick` into an event time. That is exact while
-the game resets its tick counter at the start of the Asia/Shanghai business day;
-a mid-day restart (a deploy or a crash) restarts the counter inside the same day
-and would place the following events hours too early. `parseSnapshot` therefore
-anchors such a run on its observation time (`tickAnchor: 'observed'`) and falls
-back to the business-day start otherwise. Messages carried over from the previous
-run keep the business-day mapping and are never dated after their observation.
-Rows projected before that fallback existed can be re-anchored with a command
-that is a dry run unless `--apply` is given and that refuses a window containing
-more than one tick run:
+The projector converts a message `tick` into an event time. The game's tick
+counter is not a reliable clock: it runs at roughly 19–20 ticks per second
+(varying per run) and restarts whenever the server does, so
+`business day start + tick × 50ms` drifts by tens of minutes in a day and jumps
+by hours after a mid-day restart. Every frame is therefore anchored on its own
+observation (`tickAnchor: 'observed'`, error bounded by the snapshot publish
+cadence), and the business-day mapping survives only for messages the buffer
+carried over from a previous run — those are never dated after the observation
+that reported them.
+
+Rows projected before that rule existed can be re-dated from evidence. The
+default (and most accurate) mode rebuilds the day's tick clock from the stored
+versions — every version keeps its own `server_tick` and `observed_at` — and
+interpolates each message between the two bracketing versions:
 
 ```bash
-node commands/repair-event-times.js --from 2026-12-21T08:49:00Z --to 2026-12-21T09:13:00Z
+node commands/repair-event-times.js --day 2026-12-21          # dry run
+node commands/repair-event-times.js --day 2026-12-21 --apply
 ```
+
+A window mode (`--from`/`--to`, same anchor estimation the projector used before
+this change) exists for days whose version evidence is gone; it refuses a window
+that spans more than one tick run. Both modes only rewrite `event_at` and never
+move an event into another business day.
 
 The supplied window is expected to produce 1,044 unique versions, 89 duplicate
 observations, 20 warming-up versions, 808 messages, 684 kills and 3,426 Drop
