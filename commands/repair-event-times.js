@@ -167,7 +167,7 @@ async function applyUpdates(client, updates) {
   if (updates.length === 0) return { messages: 0, kills: 0 };
   const payload = JSON.stringify(updates.map(update => ({
     server_day: update.serverDay,
-    message_id: update.messageId,
+    message_id: Number(update.messageId),
     event_at: new Date(update.afterMs).toISOString()
   })));
   const messages = await client.query(`WITH data AS (
@@ -183,7 +183,7 @@ async function applyUpdates(client, updates) {
     )
     UPDATE panel_kill_events ke SET event_at = data.event_at
     FROM data
-    WHERE ke.server_day = data.server_day AND ke.message_id = data.message_id AND ke.event_at IS DISTINCT FROM data.event_at`, [payload]);
+    WHERE ke.server_day = data.server_day AND ke.message_id = data.message_id::text AND ke.event_at IS DISTINCT FROM data.event_at`, [payload]);
   return { messages: messages.rowCount, kills: kills.rowCount };
 }
 
