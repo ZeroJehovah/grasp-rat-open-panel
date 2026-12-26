@@ -260,6 +260,8 @@ class ProjectionEngine {
     const parseResult = parseSnapshot(body, {
       observedAt,
       previous: this.lastParserCursor,
+      lastStableVersion: this.lastStableVersion,
+      versions: this.versions,
       minSteadyEntities: this.options.minSteadyEntities,
       payloadHash: metadata.payloadHash
     });
@@ -267,17 +269,15 @@ class ProjectionEngine {
     observation.parse_status = parseResult.parseStatus;
     observation.schema_version = parseResult.schemaVersion;
     observation.payload_hash = parseResult.payloadHash;
-    if (parseResult.serverDay && Number.isFinite(parseResult.serverTick)) {
-      this.lastParserCursor = {
-        serverDay: parseResult.serverDay,
-        serverTick: parseResult.serverTick,
-        resetGeneration: parseResult.resetGeneration
-      };
-    }
     if (parseResult.completeness === 'invalid') {
       observation.parse_status = 'invalid';
       return { observation, parsed: parseResult, status: 'invalid' };
     }
+    this.lastParserCursor = {
+      serverDay: parseResult.serverDay,
+      serverTick: parseResult.serverTick,
+      resetGeneration: parseResult.resetGeneration
+    };
     const existing = this.versionByKey.get(parseResult.snapshotKey);
     if (existing) {
       existing.duplicate_poll_count += 1;
@@ -410,15 +410,21 @@ class ProjectionEngine {
       // instead: a player who was online in the previous frame and is now absent
       // (or the world moved to a new day/generation) must be closed.
       const wasOnline = Boolean(previousState && previousState.online);
-      if (wasOnline && (!entitiesByUser.has(uid) || dayChanged || generationChanged)) {
+      const present = entitiesByUser.has(uid);
+      // A present player re-anchored after a partial frame gets a new base
+      // below. Close the old segment before replacing its open interval.
+      if (wasOnline && (!present || dayChanged || generationChanged || previousState.from_warming)) {
         const interval = this.openIntervals.get(uid);
         if (interval) {
           interval.online_to_snapshot_id = this.lastStableVersion?.snapshot_id ?? version.snapshot_id;
           interval.online_to_at = this.lastStableVersion?.observed_at ?? version.observed_at;
-          interval.closed_reason = dayChanged || generationChanged ? 'snapshot_boundary' : 'missing_from_steady_snapshot';
+          interval.closed_reason = present || dayChanged || generationChanged ? 'snapshot_boundary' : 'missing_from_steady_snapshot';
           this.openIntervals.delete(uid);
           this.lastTouchedIntervals.push(interval);
         }
+        // Both stores apply offline updates *after* writing present users.
+        // Closing a segment is not a logout if the player is still here.
+        if (present) continue;
         previousState.online = false;
         const player = this.players.get(uid);
         if (player) {

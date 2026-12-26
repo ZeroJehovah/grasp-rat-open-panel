@@ -96,6 +96,65 @@ function observation(engine, value, time) {
   assert.strictEqual(invalid.completeness, 'invalid');
 })();
 
+// A shrinking population is not a restart. A large uncorroborated drop,
+// on the other hand, must not immediately mark all missing users offline.
+(() => {
+  const engine = new ProjectionEngine();
+  const users = Array.from({ length: 900 }, (_, i) => entity({ user_id: i + 1, entity_id: i + 1 }));
+  const frame = (tick, count, overrides = {}) => body(tick, { entities: users.slice(0, count) }, { total_entities: 1229, ...overrides });
+  observation(engine, frame(1009793, 900), '14:05:06');
+  const below = observation(engine, frame(1010393, 897), '14:05:36');
+  assert.strictEqual(below.status, 'projected');
+  assert.deepStrictEqual(engine.lastClosedUsers, [898, 899, 900]);
+  // Hydration loads the legacy version tail, including bigint ticks as strings.
+  // Nineteen advancing versions plus the next valid frame confirm the low count.
+  assert.strictEqual(observation(engine, frame(1400000, 778), '19:30:00').status, 'warming_up');
+  assert.strictEqual(engine.players.get('779').online, true);
+  for (let i = 1; i <= 18; i += 1) {
+    engine.versions.push({ server_day: '2026-08-22', reset_generation: 0, server_tick: String(1400000 + i * 600),
+      entity_count: 778 + i % 2, completeness: 'warming_up' });
+  }
+  const low = observation(engine, frame(1430589, 778), '19:56:51');
+  assert.strictEqual(low.status, 'projected');
+  assert.strictEqual(engine.currentStates.get('779').online, false);
+  assert.strictEqual(engine.currentStates.get('778').online, true);
+  assert.strictEqual(engine.onlineIntervals.filter(row => !row.online_to_at).length, 778);
+  assert.strictEqual(engine.lastClosedUsers.length, 119);
+  assert.strictEqual(observation(engine, frame(1, 1, { visible: 2 }), '19:57:00').status, 'invalid');
+  const fewer = observation(engine, frame(1431200, 777), '19:57:21');
+  assert.strictEqual(fewer.version.reset_generation, 0, 'invalid ticks cannot reset the run');
+  assert.strictEqual(fewer.status, 'projected');
+  assert.deepStrictEqual(engine.lastClosedUsers, [778]);
+  assert.strictEqual(observation(engine, frame(1431800, 0), '19:57:51').status, 'warming_up');
+  assert.strictEqual(observation(engine, frame(1432400, 50), '19:58:21').status, 'warming_up');
+  assert.strictEqual(engine.players.get('777').online, true);
+  assert.strictEqual(observation(engine, frame(1433000, 777), '19:58:51').status, 'projected');
+  assert.strictEqual(observation(engine, frame(11, 777), '19:59:21').status, 'warming_up', 'midday tick reset');
+})();
+
+// A small new world needs corroboration. Duplicates, another day, a tiny
+// world, or a long but still growing sequence cannot establish a plateau.
+(() => {
+  const engine = new ProjectionEngine();
+  const users = Array.from({ length: 40 }, (_, i) => entity({ user_id: i + 1, entity_id: i + 1 }));
+  const frame = (tick, count) => body(tick, { entities: users.slice(0, count) });
+  for (let i = 1; i <= 20; i += 1) {
+    assert.strictEqual(observation(engine, frame(i, i), '00:10:00').status, 'warming_up');
+  }
+  for (let i = 21; i <= 39; i += 1) {
+    const payload = frame(i, 40 - i % 2);
+    assert.strictEqual(observation(engine, payload, '00:20:00').status, 'warming_up');
+    assert.strictEqual(observation(engine, payload, '00:20:30').status, 'duplicate');
+  }
+  assert.strictEqual(observation(engine, frame(40, 39), '00:21:00').status, 'projected');
+  assert.deepStrictEqual(engine.lastClosedUsers, [40]);
+  const nextDay = users.map(row => ({ ...row, daily_budget_day_key_utc8: 20688 }));
+  assert.strictEqual(observation(engine, body(41, { entities: nextDay }), '00:21:30').status, 'warming_up');
+  for (let i = 42; i <= 65; i += 1) {
+    assert.strictEqual(observation(engine, frame(i, 3), '00:22:00').status, 'warming_up');
+  }
+})();
+
 // The collector already computed this hash before enqueueing the body. A
 // consecutive duplicate can therefore skip JSON parsing and projection work
 // while still producing a durable queue terminal status.
@@ -153,6 +212,7 @@ function observation(engine, value, time) {
   const nextB = entity({ user_id: 8, entity_id: 22, name: 'b', daily_budget_day_key_utc8: 20688 });
   const recovered = observation(engine, body(12000, { entities: [nextA, nextB] }), '00:12:00');
   assert.strictEqual(recovered.status, 'projected');
+  assert.deepStrictEqual(engine.lastClosedUsers, [], '换代前的区间结束不能覆盖新一代在场的玩家');
   assert.strictEqual(engine.stateBases.length, bases + 2, '预热后的首个稳定快照要给两个玩家各写一条新 base');
   assert.strictEqual(engine.stateDeltas.length, deltas, '跨代恢复不能产生 delta');
   assert.strictEqual(engine.verifyRebuild().ok, true);

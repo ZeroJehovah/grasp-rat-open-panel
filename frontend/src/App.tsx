@@ -233,8 +233,7 @@ interface ResourceQueryState {
   error: string | null;
   versionError: string | null;
   updatedAt: string | null;
-  // 世界重启后实体集合要几分钟才长回来。实时页跟的就是这段时间的最新版本，所以要说清楚
-  // 人少是因为世界在恢复，而不是数据停在了昨天。
+  // 预热也可能是实体数突然下降，不能仅凭集合大小宣告游戏重启。
   warmingUp: boolean;
 }
 
@@ -404,7 +403,7 @@ function StatusBar({ meta, query, route }: { meta: MetaResponse; query: Resource
   const resourceLabel = route.tab === 'chat' ? '聊天' : route.tab === 'map' ? '地图' : route.tab === 'players' ? '玩家' : '击杀';
   const alert = query.versionError ? <><CircleAlert size={14} />实时版本检查失败：{query.versionError}</> : query.error ? <><CircleAlert size={14} />{resourceLabel}数据暂不可用：{query.error}</> : null;
   if (route.scope === 'history') return alert ? <div className="global-status" role="status">{alert}</div> : null;
-  return <div className="global-status" role="status">{alert || (query.loading ? <><RefreshCw size={14} className="spin" />正在加载{resourceLabel}…</> : <><span className="status-dot" />服务运行中{query.warmingUp ? ' · 世界刚重启，实体仍在恢复' : ''} · {meta.timezone}{query.updatedAt ? ` · ${formatTime(query.updatedAt)}` : ''}</>)}</div>;
+  return <div className="global-status" role="status">{alert || (query.loading ? <><RefreshCw size={14} className="spin" />正在加载{resourceLabel}…</> : <><span className="status-dot" />服务运行中{query.warmingUp ? ' · 实体数量尚未稳定，在线状态可能有延迟' : ''} · {meta.timezone}{query.updatedAt ? ` · ${formatTime(query.updatedAt)}` : ''}</>)}</div>;
 }
 
 // 实时页的列表是"最新在下"，所以要黏在底部；历史页分页之后每页都是一个独立的片段，

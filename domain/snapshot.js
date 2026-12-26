@@ -7,6 +7,10 @@ const BUSINESS_TIMEZONE = 'Asia/Shanghai';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const TICK_MS = 50;
 const DEFAULT_MIN_STEADY_ENTITIES = 900;
+const SETTLED_WINDOW = 20;
+// Within established runs (~750+ entities), the largest observed single
+// drop was about 1%. Leave margin for missed frames and normal churn.
+const MAX_POPULATION_CHANGE = 0.05;
 const MAX_HISTORY_DAYS = 62;
 // The game resets its tick counter at 00:00 Asia/Shanghai, so `business day
 // start + tick` is an exact clock. A mid-day restart (deploy, crash) restarts
@@ -227,6 +231,37 @@ function normaliseDrop(drop) {
   };
 }
 
+// A full spawn wave is sufficient, not necessary. The visible population can
+// shrink throughout a run; total_entities also counts entities out of play.
+function isSteadyPopulation({ count, minimum = DEFAULT_MIN_STEADY_ENTITIES, day, generation, tick, stable, versions = [] }) {
+  if (count >= minimum) return true;
+  if (!count) return false;
+  const sameRun = row => row?.server_day === day && row.reset_generation === generation;
+  // Follow gradual departures, but don't use a single abrupt collapse to
+  // declare a mass logout. Never inherit readiness across a day/tick reset.
+  if (sameRun(stable) && tick > Number(stable.server_tick) &&
+      stable.entity_count - count <= stable.entity_count * MAX_POPULATION_CHANGE) return true;
+
+  // A new run can settle below the usual spawn target. Require a plateau
+  // across distinct advancing versions (not polls or elapsed wall time).
+  // The persisted version tail gives the same decision after worker restart.
+  // Don't infer a full population from a handful of identical counts where
+  // even one player exceeds the tolerance (e.g. the 1–6 entity restart).
+  if (count * MAX_POPULATION_CHANGE < 1 || versions.length < SETTLED_WINDOW - 1) return false;
+  let low = count;
+  let high = count;
+  let nextTick = tick;
+  for (let i = 1; i < SETTLED_WINDOW; i += 1) {
+    const row = versions[versions.length - i];
+    if (!sameRun(row) || !(Number(row.server_tick) < nextTick)) return false;
+    low = Math.min(low, row.entity_count);
+    high = Math.max(high, row.entity_count);
+    if (high - low > high * MAX_POPULATION_CHANGE) return false;
+    nextTick = Number(row.server_tick);
+  }
+  return true;
+}
+
 function parseSnapshot(body, options = {}) {
   const payloadHash = options.payloadHash || hashBody(body);
   let payload;
@@ -293,11 +328,11 @@ function parseSnapshot(body, options = {}) {
     ? DEFAULT_MIN_STEADY_ENTITIES
     : Number(options.minSteadyEntities);
   const minSteadyEntities = Number.isFinite(configuredMinSteadyEntities) ? configuredMinSteadyEntities : DEFAULT_MIN_STEADY_ENTITIES;
-  const completeness = errors.length > 0
-    ? 'invalid'
-    : entities.length < minSteadyEntities
-      ? 'warming_up'
-      : 'steady';
+  const complete = !errors.length && isSteadyPopulation({
+    count: entities.length, minimum: minSteadyEntities, day: serverDay, generation: resetGeneration,
+    tick: top.tick, stable: options.lastStableVersion, versions: options.versions
+  });
+  const completeness = errors.length ? 'invalid' : complete ? 'steady' : 'warming_up';
   const normalizedEntities = entities.map(normaliseEntity);
   const normalizedMessages = messages.map(normaliseMessage);
   const normalizedDrops = drops.map(normaliseDrop);
@@ -305,7 +340,7 @@ function parseSnapshot(body, options = {}) {
   const snapshotId = `snap-${crypto.createHash('sha256').update(snapshotKey).digest('hex').slice(0, 24)}`;
   return {
     valid: completeness !== 'invalid',
-    complete: completeness === 'steady',
+    complete,
     completeness,
     parseStatus: completeness === 'invalid' ? 'invalid' : 'parsed',
     schemaVersion: SCHEMA_VERSION,
@@ -437,6 +472,7 @@ module.exports = {
   ENTITY_FIELDS,
   STATE_FIELDS,
   NUMERIC_ENTITY_FIELDS,
+  isSteadyPopulation,
   parseSnapshot,
   normaliseEntity,
   diffState,

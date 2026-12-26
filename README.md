@@ -28,7 +28,13 @@ At the current 15-second polling interval this normally covers about 5 minutes
 Pending and failed queue bodies remain available for projection/retry, and
 cleanup errors are logged and retried after the next successful response.
 The validator distinguishes `steady`, `warming_up`, and `invalid`; incomplete
-versions never bulk-close online intervals.
+versions never bulk-close online intervals. Reaching 900 visible entities is a
+fast path, not an ongoing minimum. Within the same business day and reset
+generation, advancing frames can follow gradual declines (up to 5% below the
+last steady count). Otherwise, a smaller world can qualify after 20 distinct
+versions with increasing ticks and counts within 5% of their peak, provided
+the current count is at least 20. Duplicate polls do not count toward this
+window. `total_entities` is not an online population estimate.
 
 ## Development commands
 
